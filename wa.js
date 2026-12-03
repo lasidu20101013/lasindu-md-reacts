@@ -9,14 +9,18 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  downloadMediaMessage,
   DisconnectReason,
 } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode');
 const pino = require('pino');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+const persistDb = require('./persist');
 
 let AUTH_BASE = path.join(__dirname, 'data', 'wa_auth');
+let UPLOAD_DIR = path.join(__dirname, 'data', 'uploads');
 const sessions = {};   // userId -> { sock, chats, opts }
 const targets = {};    // userId -> socketId (where to emit)
 let IO = null;
@@ -24,7 +28,28 @@ let IO = null;
 function init(io, dataDir) {
   IO = io;
   AUTH_BASE = path.join(dataDir, 'wa_auth');
+  UPLOAD_DIR = path.join(dataDir, 'uploads');
   fs.mkdirSync(AUTH_BASE, { recursive: true });
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+
+function mediaKind(message) {
+  if (!message) return null;
+  if (message.imageMessage) return 'image';
+  if (message.videoMessage) return 'video';
+  if (message.audioMessage) return 'voice';
+  if (message.stickerMessage) return 'sticker';
+  if (message.documentMessage) return 'document';
+  return null;
+}
+async function downloadAndSave(sock, msg, kind) {
+  try {
+    const buffer = await downloadMediaMessage(msg, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+    const ext = kind === 'image' ? 'jpg' : kind === 'video' ? 'mp4' : kind === 'voice' ? 'ogg' : kind === 'sticker' ? 'webp' : 'bin';
+    const name = crypto.randomBytes(8).toString('hex') + '.' + ext;
+    fs.writeFileSync(path.join(UPLOAD_DIR, name), buffer);
+    return '/uploads/' + name;
+  } catch (e) { return null; }
 }
 function emit(userId, event, data) {
   const sid = targets[userId];
@@ -46,9 +71,19 @@ function textOf(message) {
 
 async function startSession(userId, socketId, opts = {}) {
   targets[userId] = socketId;
-  if (sessions[userId] && sessions[userId].sock) {
-    // already running — if connected, just report ready
-    if (sessions[userId].ready) emit(userId, 'wa-ready', {});
+  const existing = sessions[userId];
+  if (existing && existing.sock) {
+    if (existing.ready) { emit(userId, 'wa-ready', {}); return; }
+    // session is up but not linked yet — if they now want a pair code, request it on this socket
+    if (opts.method === 'code' && opts.phone && !existing.sock.authState.creds.registered) {
+      try {
+        const phone = opts.phone.replace(/[^0-9]/g, '');
+        const code = await existing.sock.requestPairingCode(phone);
+        emit(userId, 'wa-code', { code: code.match(/.{1,4}/g)?.join('-') || code });
+      } catch (e) {
+        emit(userId, 'wa-error', { msg: 'Could not get pair code. Check the number and try again.' });
+      }
+    }
     return;
   }
 
@@ -80,7 +115,7 @@ async function startSession(userId, socketId, opts = {}) {
     }, 3000);
   }
 
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', async () => { await saveCreds(); persistDb.scheduleBackup(); });
 
   sock.ev.on('connection.update', async (u) => {
     const { connection, lastDisconnect, qr } = u;
@@ -122,7 +157,19 @@ async function startSession(userId, socketId, opts = {}) {
   sock.ev.on('messages.upsert', ({ messages }) => {
     messages.forEach(m => {
       const entry = storeMessage(userId, m, true);
-      if (entry) emit(userId, 'wa-message', entry);
+      if (entry) {
+        emit(userId, 'wa-message', entry);
+        const kind = mediaKind(m.message);
+        if (kind) {
+          downloadAndSave(sock, m, kind).then(url => {
+            if (!url) return;
+            const s = sessions[userId]; if (!s) return;
+            const stored = (s.chats[entry.jid] && s.chats[entry.jid].messages.find(x => x.id === entry.id));
+            if (stored) { stored.mediaUrl = url; stored.mediaType = kind; }
+            emit(userId, 'wa-media', { jid: entry.jid, id: entry.id, mediaUrl: url, mediaType: kind });
+          }).catch(() => {});
+        }
+      }
     });
     emit(userId, 'wa-chats', { chats: listChats(userId) });
   });
@@ -139,6 +186,9 @@ function storeMessage(userId, m, live) {
     jid, fromMe: !!m.key.fromMe, text, name,
     time: (Number(m.messageTimestamp) || Date.now() / 1000) * 1000,
     id: m.key.id,
+    mediaType: mediaKind(m.message) || null, mediaUrl: null,
+    isGroup: jid.endsWith('@g.us'),
+    author: jid.endsWith('@g.us') ? (m.pushName || (m.key.participant || '').split('@')[0]) : null,
   };
   s.chats[jid] = s.chats[jid] || { jid, name, messages: [] };
   if (!m.key.fromMe && name) s.chats[jid].name = s.chats[jid].name || name;
@@ -169,6 +219,19 @@ async function sendMessage(userId, jid, text) {
   const s = sessions[userId]; if (!s || !s.sock) throw new Error('not connected');
   await s.sock.sendMessage(jid, { text });
 }
+async function sendMedia(userId, jid, dataUrl, kind, fileName) {
+  const s = sessions[userId]; if (!s || !s.sock) throw new Error('not connected');
+  const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (!m) throw new Error('bad media');
+  const buffer = Buffer.from(m[2], 'base64');
+  const mimetype = m[1];
+  let content;
+  if (kind === 'image') content = { image: buffer };
+  else if (kind === 'video') content = { video: buffer };
+  else if (kind === 'voice') content = { audio: buffer, mimetype: 'audio/mp4', ptt: true };
+  else content = { document: buffer, mimetype, fileName: fileName || 'file' };
+  await s.sock.sendMessage(jid, content);
+}
 async function logout(userId) {
   const s = sessions[userId];
   if (s && s.sock) { try { await s.sock.logout(); } catch (e) {} }
@@ -179,4 +242,4 @@ async function logout(userId) {
 function setTarget(userId, socketId) { targets[userId] = socketId; }
 function isReady(userId) { return !!(sessions[userId] && sessions[userId].ready); }
 
-module.exports = { init, startSession, sendMessage, logout, listChats, chatMessages, setTarget, isReady };
+module.exports = { init, startSession, sendMessage, sendMedia, logout, listChats, chatMessages, setTarget, isReady };

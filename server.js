@@ -13,6 +13,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
 const wa = require('./wa');
+const persistDb = require('./persist');
 
 const app = express();
 const server = http.createServer(app);
@@ -24,16 +25,15 @@ const STORE_PATH = path.join(DATA_DIR, 'store.json');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-let store = { nextId: 1, rooms: {}, messages: {}, reactions: {}, profiles: {} };
-try {
-  if (fs.existsSync(STORE_PATH)) store = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
-} catch (e) { console.error('store load failed, starting fresh'); }
+// store is loaded in boot() below (after optional DB restore)
+let store = { nextId: 1, rooms: {}, messages: {}, reactions: {}, profiles: {}, pins: {} };
 
 let saveTimer = null;
 function persist() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     try { fs.writeFileSync(STORE_PATH, JSON.stringify(store)); } catch (e) {}
+    persistDb.scheduleBackup();
   }, 600);
 }
 const rMsgs = c => (store.messages[c] = store.messages[c] || []);
@@ -134,6 +134,11 @@ io.on('connection', (socket) => {
     try { await wa.sendMessage(uid, jid, text); }
     catch (e) { socket.emit('wa-error', { msg: 'Send failed' }); }
   });
+  socket.on('wa-send-media', async ({ userId, jid, dataUrl, kind, fileName }) => {
+    const uid = userId || (socket.data && socket.data.userId); if (!uid || !jid || !dataUrl) return;
+    try { await wa.sendMedia(uid, jid, dataUrl, kind || 'document', fileName); }
+    catch (e) { socket.emit('wa-error', { msg: 'Media send failed' }); }
+  });
   socket.on('wa-logout', async ({ userId }) => {
     const uid = userId || (socket.data && socket.data.userId); if (!uid) return;
     await wa.logout(uid); socket.emit('wa-logout', {});
@@ -162,7 +167,7 @@ io.on('connection', (socket) => {
     persist();
 
     const history = rMsgs(code).slice(-300);
-    socket.emit('joined', { code, createdAt: room.createdAt, history, reactions: reactionList(code), profiles: roster(code), users: roster(code) });
+    socket.emit('joined', { code, createdAt: room.createdAt, history, reactions: reactionList(code), profiles: roster(code), users: roster(code), pinnedId: store.pins[code] || null });
     io.to(code).emit('presence', { users: roster(code) });
   });
 
@@ -204,6 +209,24 @@ io.on('connection', (socket) => {
     if (msg) { msg.deleted = 1; msg.text = null; msg.mediaUrl = null; persist(); io.to(d.code).emit('deleted', { msgId }); }
   });
 
+  socket.on('edit', ({ msgId, text }) => {
+    const d = socket.data; if (!d || !d.code || !msgId || !text) return;
+    const arr = rMsgs(d.code);
+    const msg = arr.find(x => x.id === msgId && x.sender === d.userId && !x.deleted && x.type === 'text');
+    if (msg) { msg.text = String(text).slice(0, 2000); msg.edited = 1; persist(); io.to(d.code).emit('edited', { msgId, text: msg.text }); }
+  });
+
+  socket.on('pin', ({ msgId }) => {
+    const d = socket.data; if (!d || !d.code || !msgId) return;
+    store.pins[d.code] = msgId; persist();
+    io.to(d.code).emit('pinned', { msgId });
+  });
+  socket.on('unpin', () => {
+    const d = socket.data; if (!d || !d.code) return;
+    delete store.pins[d.code]; persist();
+    io.to(d.code).emit('pinned', { msgId: null });
+  });
+
   socket.on('profile', ({ name, avatar }) => {
     const d = socket.data; if (!d || !d.code) return;
     if (name) d.name = name;
@@ -231,4 +254,9 @@ io.on('connection', (socket) => {
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log('Dilo v3 running on port ' + PORT));
+(async function boot() {
+  try { await persistDb.initPersist(DATA_DIR); } catch (e) { console.error('[persist] init failed: ' + e.message); }
+  try { if (fs.existsSync(STORE_PATH)) store = Object.assign(store, JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'))); } catch (e) { console.error('store load failed, starting fresh'); }
+  store.pins = store.pins || {};
+  server.listen(PORT, () => console.log('Dilo Web running on port ' + PORT));
+})();
