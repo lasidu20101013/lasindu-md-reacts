@@ -225,7 +225,7 @@ function show(id){ document.querySelectorAll('.screen').forEach(s=>s.classList.r
 let uid = localStorage.getItem('dilo_uid');
 if(!uid){ uid='u_'+Math.random().toString(36).slice(2,11); localStorage.setItem('dilo_uid',uid); }
 
-let connected=false, chats=[], activeJid=null, activeName='';
+let connected=false, chats=[], activeJid=null, activeName='', lastQrURL='';
 
 /* ---- connect / resume ---- */
 socket.on('connect',()=>{
@@ -238,11 +238,11 @@ $('tabQr').onclick=()=>switchTab('qr');
 $('tabCode').onclick=()=>switchTab('code');
 function switchTab(t){ $('tabQr').classList.toggle('active',t==='qr'); $('tabCode').classList.toggle('active',t==='code');
   $('qrPane').style.display=t==='qr'?'flex':'none'; $('codePane').style.display=t==='code'?'flex':'none';
-  if(t==='qr') socket.emit('wa-start',{userId:uid,method:'qr'}); }
+  if(t==='qr' && lastQrURL) $('qrBox').innerHTML=`<img src="${lastQrURL}" alt="QR">`; }
 $('getCode').onclick=()=>{ const p=$('phone').value.replace(/[^0-9]/g,''); if(p.length<9){toast('Enter full number with country code');return;}
   $('getCode').disabled=true; $('getCode').textContent='Requesting…'; socket.emit('wa-start',{userId:uid,method:'code',phone:p}); };
 
-socket.on('wa-qr',({dataURL})=>{ if(!connected){ show('s-pair'); switchTabSilent('qr'); $('qrBox').innerHTML=`<img src="${dataURL}" alt="QR">`; } });
+socket.on('wa-qr',({dataURL})=>{ lastQrURL=dataURL; if(!connected){ show('s-pair'); switchTabSilent('qr'); $('qrBox').innerHTML=`<img src="${dataURL}" alt="QR">`; } });
 function switchTabSilent(t){ $('tabQr').classList.toggle('active',t==='qr'); $('tabCode').classList.toggle('active',t==='code'); $('qrPane').style.display=t==='qr'?'flex':'none'; $('codePane').style.display=t==='code'?'flex':'none'; }
 socket.on('wa-code',({code})=>{ show('s-pair'); switchTabSilent('code'); $('codeOut').style.display='block'; $('pairCode').textContent=code; $('getCode').disabled=false; $('getCode').textContent='Get code'; });
 socket.on('wa-error',({msg})=>{ toast(msg||'Error'); $('getCode').disabled=false; $('getCode').textContent='Get code'; });

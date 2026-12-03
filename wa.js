@@ -24,6 +24,8 @@ let AUTH_BASE = path.join(__dirname, 'data', 'wa_auth');
 let UPLOAD_DIR = path.join(__dirname, 'data', 'uploads');
 const sessions = {};   // userId -> { sock, chats, opts }
 const targets = {};    // userId -> socketId (where to emit)
+const creating = {};   // userId -> true while a socket is being created (lock)
+const attempts = {};   // userId -> reconnect attempt counter
 let IO = null;
 
 function init(io, dataDir) {
@@ -82,9 +84,12 @@ async function startSession(userId, socketId, opts = {}) {
       delete sessions[userId];
       // fall through to create a new session in code mode below
     } else {
-      return; // QR session already running
+      return; // QR session already running — never create a duplicate (duplicates cause 440 storms)
     }
   }
+
+  if (creating[userId]) return; // another create is already in flight
+  creating[userId] = true;
 
   const dir = path.join(AUTH_BASE, userId.replace(/[^a-zA-Z0-9_]/g, ''));
   fs.mkdirSync(dir, { recursive: true });
@@ -100,9 +105,11 @@ async function startSession(userId, socketId, opts = {}) {
     // Pairing code is far more reliable with a standard browser identity than a custom one
     browser: Browsers.ubuntu('Chrome'),
     syncFullHistory: false,
+    markOnlineOnConnect: false,
   });
   console.log('[wa] session created for', userId, 'method=', opts.method);
   sessions[userId] = { sock, chats: sessions[userId]?.chats || {}, ready: false, opts };
+  creating[userId] = false; // socket registered — release the lock
 
   // pair code (phone-number login, no QR scan)
   if (opts.method === 'code' && opts.phone && !sock.authState.creds.registered) {
@@ -129,34 +136,64 @@ async function startSession(userId, socketId, opts = {}) {
       try { emit(userId, 'wa-qr', { dataURL: await qrcode.toDataURL(qr) }); } catch (e) {}
     }
     if (connection === 'open') {
-      sessions[userId].ready = true;
+      if (sessions[userId]) sessions[userId].ready = true;
+      attempts[userId] = 0;
       emit(userId, 'wa-ready', {});
       emit(userId, 'wa-chats', { chats: listChats(userId) });
     }
     if (connection === 'close') {
-      sessions[userId].ready = false;
+      if (sessions[userId]) sessions[userId].ready = false;
       const code = lastDisconnect?.error?.output?.statusCode;
-      if (code === DisconnectReason.loggedOut) {
+
+      // Logged out — wipe and ask the user to pair again
+      if (code === DisconnectReason.loggedOut || code === 401) {
         emit(userId, 'wa-logout', {});
-        delete sessions[userId];
+        delete sessions[userId]; creating[userId] = false;
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
-      } else {
-        // transient disconnect — reconnect, reusing saved creds
-        delete sessions[userId];
-        startSession(userId, targets[userId], { method: 'resume' }).catch(() => {});
+        return;
       }
+      // Connection replaced / conflict (440) — another socket owns the account now.
+      // Reconnecting here is exactly what causes the infinite 440 storm, so STAND DOWN.
+      if (code === DisconnectReason.connectionReplaced || code === 440) {
+        console.log('[wa] connection replaced (440) — standing down to avoid loop');
+        delete sessions[userId]; creating[userId] = false;
+        return;
+      }
+      // Transient (515 restart after pairing, 408/428/503 timeouts) — reconnect with capped backoff
+      attempts[userId] = (attempts[userId] || 0) + 1;
+      delete sessions[userId]; creating[userId] = false;
+      if (attempts[userId] > 6) { console.log('[wa] giving up after ' + attempts[userId] + ' retries'); return; }
+      const wait = Math.min(10000, 1500 * attempts[userId]);
+      console.log('[wa] reconnecting in ' + wait + 'ms (attempt ' + attempts[userId] + ')');
+      setTimeout(() => { if (!sessions[userId] && !creating[userId]) startSession(userId, targets[userId], { method: 'resume' }).catch(() => {}); }, wait);
     }
   });
 
-  // history sync — seed chat list with names + recent messages
+  // history sync — seed chat list with names, timestamps + recent messages
   sock.ev.on('messaging-history.set', ({ chats, messages }) => {
     const s = sessions[userId]; if (!s) return;
     (chats || []).forEach(c => {
-      if (!c.id || c.id.endsWith('@g.us') && false) {}
-      s.chats[c.id] = s.chats[c.id] || { jid: c.id, name: c.name || c.id.split('@')[0], messages: [] };
-      if (c.name) s.chats[c.id].name = c.name;
+      if (!c.id) return;
+      const cur = s.chats[c.id] || { jid: c.id, name: '', messages: [] };
+      cur.name = c.name || c.subject || cur.name || (c.id.endsWith('@g.us') ? 'Group' : c.id.split('@')[0]);
+      cur.convTime = (Number(c.conversationTimestamp) || 0) * 1000;
+      s.chats[c.id] = cur;
     });
     (messages || []).forEach(m => storeMessage(userId, m, false));
+    console.log('[wa] history chunk: chats=' + (chats || []).length + ' messages=' + (messages || []).length);
+    emit(userId, 'wa-chats', { chats: listChats(userId) });
+  });
+
+  // live chat updates
+  sock.ev.on('chats.upsert', (newChats) => {
+    const s = sessions[userId]; if (!s) return;
+    (newChats || []).forEach(c => {
+      if (!c.id) return;
+      const cur = s.chats[c.id] || { jid: c.id, name: '', messages: [] };
+      cur.name = c.name || cur.name || (c.id.endsWith('@g.us') ? 'Group' : c.id.split('@')[0]);
+      cur.convTime = (Number(c.conversationTimestamp) || 0) * 1000 || cur.convTime;
+      s.chats[c.id] = cur;
+    });
     emit(userId, 'wa-chats', { chats: listChats(userId) });
   });
 
@@ -211,11 +248,12 @@ function listChats(userId) {
   return Object.values(s.chats)
     .map(c => {
       const last = c.messages[c.messages.length - 1];
-      return { jid: c.jid, name: c.name, last: last ? last.text : '', time: last ? last.time : 0, fromMe: last ? last.fromMe : false };
+      const time = last ? last.time : (c.convTime || 0);
+      return { jid: c.jid, name: c.name || c.jid.split('@')[0], last: last ? last.text : '', time, fromMe: last ? last.fromMe : false };
     })
     .filter(c => c.time > 0)
     .sort((a, b) => b.time - a.time)
-    .slice(0, 50);
+    .slice(0, 80);
 }
 function chatMessages(userId, jid) {
   const s = sessions[userId]; if (!s || !s.chats[jid]) return [];
