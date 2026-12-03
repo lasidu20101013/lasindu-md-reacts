@@ -10,6 +10,7 @@ const {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
   downloadMediaMessage,
+  Browsers,
   DisconnectReason,
 } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode');
@@ -90,14 +91,17 @@ async function startSession(userId, socketId, opts = {}) {
   const { state, saveCreds } = await useMultiFileAuthState(dir);
   const { version } = await fetchLatestBaileysVersion();
 
+  const usePairCode = opts.method === 'code';
   const sock = makeWASocket({
     version,
     auth: state,
     printQRInTerminal: false,
     logger: pino({ level: 'silent' }),
-    browser: ['Dilo', 'Chrome', '1.0.0'],
+    // Pairing code is far more reliable with a standard browser identity than a custom one
+    browser: Browsers.ubuntu('Chrome'),
     syncFullHistory: false,
   });
+  console.log('[wa] session created for', userId, 'method=', opts.method);
   sessions[userId] = { sock, chats: sessions[userId]?.chats || {}, ready: false, opts };
 
   // pair code (phone-number login, no QR scan)
@@ -105,9 +109,12 @@ async function startSession(userId, socketId, opts = {}) {
     setTimeout(async () => {
       try {
         const phone = opts.phone.replace(/[^0-9]/g, '');
+        console.log('[wa] requesting pairing code for +' + phone);
         const code = await sock.requestPairingCode(phone);
+        console.log('[wa] pairing code issued:', code);
         emit(userId, 'wa-code', { code: code.match(/.{1,4}/g)?.join('-') || code });
       } catch (e) {
+        console.error('[wa] pairing code failed:', e.message);
         emit(userId, 'wa-error', { msg: 'Could not get pair code. Check the number.' });
       }
     }, 3000);
@@ -117,6 +124,7 @@ async function startSession(userId, socketId, opts = {}) {
 
   sock.ev.on('connection.update', async (u) => {
     const { connection, lastDisconnect, qr } = u;
+    if (connection) console.log('[wa] connection:', connection, lastDisconnect?.error?.output?.statusCode || '');
     if (qr && opts.method !== 'code') {
       try { emit(userId, 'wa-qr', { dataURL: await qrcode.toDataURL(qr) }); } catch (e) {}
     }
