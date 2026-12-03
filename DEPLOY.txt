@@ -1,0 +1,122 @@
+=====================================================
+  DILO — Railway Deploy Guide (Termux + GitHub)
+=====================================================
+
+FOLDER STRUCTURE (මෙහෙමයි තියෙන්න ඕනේ):
+
+  dilo-railway/
+  ├── server.js
+  ├── package.json
+  ├── .gitignore
+  └── public/
+      └── index.html
+
+zip එක extract කරාම මේ structure එක එනවා.
+
+-----------------------------------------------------
+STEP 1 — Termux ready කරන්න
+-----------------------------------------------------
+pkg update && pkg upgrade -y
+pkg install git -y
+
+git config --global user.name "ඔයාගේ නම"
+git config --global user.email "ඔයාගේ@email.com"
+
+-----------------------------------------------------
+STEP 2 — GitHub repo එකක් හදන්න
+-----------------------------------------------------
+1. github.com යන්න → New repository
+2. නමක් දෙන්න: dilo-chat
+3. Private තෝරන්න (recommend) → Create repository
+4. repo URL එක copy කරගන්න (උදා: https://github.com/username/dilo-chat.git)
+
+-----------------------------------------------------
+STEP 3 — Code එක push කරන්න (Termux)
+-----------------------------------------------------
+# files තියෙන folder එකට cd කරන්න
+cd dilo-railway
+
+git init
+git add .
+git commit -m "Dilo chat app"
+git branch -M main
+git remote add origin https://github.com/username/dilo-chat.git
+git push -u origin main
+
+# GitHub password එක place එකේ Personal Access Token එකක් ඕනේ වෙනවා
+# github.com → Settings → Developer settings → Personal access tokens →
+# Tokens (classic) → Generate → "repo" scope තෝරන්න → token එක copy කරන්න
+# push කරද්දී password field එකට ඒ token එක paste කරන්න
+
+-----------------------------------------------------
+STEP 4 — Railway එකට deploy කරන්න
+-----------------------------------------------------
+1. railway.app → login
+2. "New Project" → "Deploy from GitHub repo"
+3. dilo-chat repo එක තෝරන්න
+4. Railway ඉබේම Node.js detect කරලා build කරනවා (npm install + npm start)
+5. Build ඉවර වෙනකම් wait කරන්න (2-3 min)
+
+-----------------------------------------------------
+STEP 5 — Domain එකක් ගන්න
+-----------------------------------------------------
+1. Railway → ඔයාගේ service → "Settings" → "Networking"
+2. "Generate Domain" click කරන්න
+3. එතකොට public URL එකක් දෙනවා (උදා: dilo-chat-production.up.railway.app)
+4. ඒක browser එකේ open කරලා බලන්න ✅
+
+-----------------------------------------------------
+STEP 6 — Messages save වෙන්න (Volume) [වැදගත්]
+-----------------------------------------------------
+Volume එකක් නැත්තං redeploy කරද්දී messages යනවා. Permanent වෙන්න:
+
+1. Railway → service → "Variables" → "New Variable"
+   DB_PATH = /data/dilo.db
+2. Railway → service → "Settings" → scroll to "Volumes" → "Add Volume"
+   Mount path: /data
+3. Redeploy වෙනවා → දැන් messages permanent ✅
+
+-----------------------------------------------------
+STEP 7 — Updates push කරන්න (පස්සේ changes)
+-----------------------------------------------------
+cd dilo-railway
+git add .
+git commit -m "update"
+git push
+
+# Railway ඉබේම auto-deploy වෙනවා 🔄
+
+-----------------------------------------------------
+TEST කරන්න
+-----------------------------------------------------
+1. Railway URL එක normal browser tab එකක open → room හදලා code ගන්න
+2. Incognito tab එකක same URL → code එකෙන් join
+3. දෙන්නා අතර real-time chat ✅
+
+-----------------------------------------------------
+FEATURES
+-----------------------------------------------------
+✓ Real-time 2-way chat (Socket.io)
+✓ Pair code system — phone number ඕනේ නැහැ
+✓ Online / offline / typing indicators
+✓ Seen receipts (✓✓)
+✓ Relationship day counter
+✓ App lock (PIN)
+✓ Messages saved (SQLite + volume)
+✓ Private — දෙන්නට විතරක්
+
+-----------------------------------------------------
+TROUBLESHOOTING
+-----------------------------------------------------
+• Build fail (better-sqlite3): Railway → Settings → ensure Node 18+.
+  package.json එකේ "engines" එකෙන් ඒක handle කරනවා.
+• Chat connect වෙන්නේ නැහැ: URL එක https:// ද බලන්න, domain generate කළාද බලන්න.
+• Messages යනවා redeploy එකේදී: Step 6 volume එක add කළාද බලන්න.
+
+-----------------------------------------------------
+NEXT (කියන්න, add කරනවා)
+-----------------------------------------------------
+• End-to-end encryption
+• Photos / voice messages
+• Disappearing messages
+• Push notifications
