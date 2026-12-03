@@ -74,17 +74,15 @@ async function startSession(userId, socketId, opts = {}) {
   const existing = sessions[userId];
   if (existing && existing.sock) {
     if (existing.ready) { emit(userId, 'wa-ready', {}); return; }
-    // session is up but not linked yet — if they now want a pair code, request it on this socket
-    if (opts.method === 'code' && opts.phone && !existing.sock.authState.creds.registered) {
-      try {
-        const phone = opts.phone.replace(/[^0-9]/g, '');
-        const code = await existing.sock.requestPairingCode(phone);
-        emit(userId, 'wa-code', { code: code.match(/.{1,4}/g)?.join('-') || code });
-      } catch (e) {
-        emit(userId, 'wa-error', { msg: 'Could not get pair code. Check the number and try again.' });
-      }
+    if (opts.method === 'code') {
+      // A pairing code must come from a FRESH socket — reusing the QR socket makes
+      // WhatsApp show "Couldn't link device". Tear the QR socket down and recreate.
+      try { existing.sock.end(new Error('switch-to-pair-code')); } catch (e) {}
+      delete sessions[userId];
+      // fall through to create a new session in code mode below
+    } else {
+      return; // QR session already running
     }
-    return;
   }
 
   const dir = path.join(AUTH_BASE, userId.replace(/[^a-zA-Z0-9_]/g, ''));
